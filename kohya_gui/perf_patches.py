@@ -108,6 +108,35 @@ def _compress_template_body(res, request) -> None:
 _API_INFO_MARKER = b"<script>window.gradio_api_info = "
 _SCRIPT_CLOSE = b"</script>"
 
+# The inlined app config script sits in the head, before the entry script and
+# stylesheet tags, so the browser must tokenize the multi-megabyte blob before
+# it can even discover the critical assets or paint the shell. Module scripts
+# only execute after document parsing completes, so relocating the config
+# script to the end of the body keeps its execute-before-entry contract while
+# letting the critical markup parse first.
+_CONFIG_MARKER = b"<script>window.gradio_config = "
+_BODY_CLOSE = b"</body>"
+
+
+def _move_config_after_critical_markup(res) -> None:
+    body = getattr(res, "body", None)
+    if not body:
+        return
+    start = body.find(_CONFIG_MARKER)
+    if start == -1:
+        return
+    end = body.find(_SCRIPT_CLOSE, start)
+    if end == -1:
+        return
+    end += len(_SCRIPT_CLOSE)
+    config_script = body[start:end]
+    remainder = body[:start] + body[end:]
+    close = remainder.rfind(_BODY_CLOSE)
+    if close == -1:
+        return
+    res.body = remainder[:close] + config_script + remainder[close:]
+    res.headers["content-length"] = str(len(res.body))
+
 
 def _strip_inline_api_info(res) -> None:
     body = getattr(res, "body", None)
@@ -211,6 +240,7 @@ def install_perf_patches() -> None:
     def perf_template_response(*args, **kwargs):
         res = base(*args, **kwargs)
         _strip_inline_api_info(res)
+        _move_config_after_critical_markup(res)
         _compress_template_body(res, kwargs.get("request"))
         res.headers["cache-control"] = HTML_CACHE_CONTROL
         return res
