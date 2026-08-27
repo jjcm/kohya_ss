@@ -34,6 +34,7 @@ from kohya_gui.offline_assets import (
     install_offline_template_patches,
     sanitize_readme_for_about,
 )
+from kohya_gui.perf_patches import install_perf_patches
 
 PYTHON = sys.executable
 project_dir = os.path.dirname(os.path.abspath(__file__))
@@ -130,6 +131,8 @@ def UI(**kwargs):
     install_offline_template_patches()
     # Add custom JavaScript if specified
     add_javascript(kwargs.get("language"))
+    # Delivery/perf patches last so they wrap the fully rewritten response.
+    install_perf_patches()
     headless = kwargs.get("headless", False)
     log.info(f"headless: {headless}")
     if should_recommend_headless(headless):
