@@ -13,6 +13,8 @@ language is set) so this wraps the fully rewritten response.
 from __future__ import annotations
 
 import gzip
+import hashlib
+import threading
 
 import brotli  # ships with gradio (used by its asset compression middleware)
 import gradio as gr
@@ -33,6 +35,35 @@ _GZIP_LEVEL = 6
 _MIN_COMPRESS_SIZE = 1024
 
 
+# Max-compression cache for the entry document. The document bytes are stable
+# for the life of the server process, so the densest (slow) compression level
+# is worth paying once off the request path: the first request is served with
+# the fast level while a background thread builds the dense variant, and every
+# later request serves the cached bytes with no recompression at all.
+_MAX_BROTLI_QUALITY = 11
+_MAX_GZIP_LEVEL = 9
+_DOC_CACHE_MAX_ENTRIES = 8
+_doc_cache: dict[tuple[str, str], bytes] = {}
+_doc_cache_pending: set[tuple[str, str]] = set()
+_doc_cache_lock = threading.Lock()
+
+
+def _dense_compress_later(key: tuple[str, str], body: bytes, encoding: str) -> None:
+    def work() -> None:
+        if encoding == "br":
+            dense = brotli.compress(
+                body, quality=_MAX_BROTLI_QUALITY, mode=brotli.MODE_TEXT
+            )
+        else:
+            dense = gzip.compress(body, compresslevel=_MAX_GZIP_LEVEL)
+        with _doc_cache_lock:
+            if len(_doc_cache) < _DOC_CACHE_MAX_ENTRIES:
+                _doc_cache[key] = dense
+            _doc_cache_pending.discard(key)
+
+    threading.Thread(target=work, name="kohya-doc-compress", daemon=True).start()
+
+
 def _compress_template_body(res, request) -> None:
     if request is None or not getattr(res, "body", None):
         return
@@ -40,15 +71,28 @@ def _compress_template_body(res, request) -> None:
         return
     accept_encoding = request.headers.get("accept-encoding", "")
     if "br" in accept_encoding:
-        res.body = brotli.compress(
-            res.body, quality=_BROTLI_QUALITY, mode=brotli.MODE_TEXT
-        )
         encoding = "br"
     elif "gzip" in accept_encoding:
-        res.body = gzip.compress(res.body, compresslevel=_GZIP_LEVEL)
         encoding = "gzip"
     else:
         return
+    key = (hashlib.sha1(res.body).hexdigest(), encoding)
+    with _doc_cache_lock:
+        cached = _doc_cache.get(key)
+        schedule = cached is None and key not in _doc_cache_pending
+        if schedule:
+            _doc_cache_pending.add(key)
+    if cached is not None:
+        res.body = cached
+    else:
+        if schedule:
+            _dense_compress_later(key, res.body, encoding)
+        if encoding == "br":
+            res.body = brotli.compress(
+                res.body, quality=_BROTLI_QUALITY, mode=brotli.MODE_TEXT
+            )
+        else:
+            res.body = gzip.compress(res.body, compresslevel=_GZIP_LEVEL)
     # Mutate headers in place: init_headers() would swap raw_headers out from
     # under the cached MutableHeaders view and drop these edits.
     res.headers["content-encoding"] = encoding
